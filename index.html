@@ -83,11 +83,8 @@ h2{font:clamp(30px,7vw,58px)/1 var(--d);letter-spacing:-.02em;margin-bottom:22px
 </div>
 <div id="app"><div id="bars"></div><div id="stage"></div></div>
 <script>
-// Chave de API do site (uma só, gratuita em last.fm/api/account/create). Quem usa o site só digita o usuário.
-const API_KEY='COLE_SUA_CHAVE_AQUI';
-
 const $=s=>document.querySelector(s);
-const API='https://ws.audioscribbler.com/2.0/';
+const API='https://ws.audioscribbler.com/1.0/user/';
 const e=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const n=x=>Number(x).toLocaleString('pt-BR');
 const arr=x=>x==null?[]:Array.isArray(x)?x:[x];
@@ -99,59 +96,30 @@ for(let y=yNow;y>=yNow-6;y--)$('#y').add(new Option(y,y));
 try{$('#u').value=localStorage.getItem('lfm_u')||''}catch(_){}
 const say=t=>$('#msg').textContent=t;
 
-async function lf(p){
-  const u=new URL(API);
-  Object.entries({...p,api_key:API_KEY,format:'json'}).forEach(([k,v])=>u.searchParams.set(k,v));
-  const j=await (await fetch(u)).json();
-  if(j.error)throw new Error(j.message||'Erro na API do Last.fm');
-  return j;
+async function lf(path,q){
+  const r=await fetch(API+encodeURIComponent(q.user)+'/'+path+'.xml?from='+q.from+'&to='+q.to);
+  if(!r.ok)throw new Error('o Last.fm não respondeu (código '+r.status+')');
+  const x=new DOMParser().parseFromString(await r.text(),'text/xml'),root=x.documentElement;
+  if(!/^weekly/.test(root.nodeName))throw new Error('resposta inesperada do Last.fm');
+  return [...root.children].map(c=>({name:c.querySelector('name')?.textContent||'',artist:{'#text':c.querySelector('artist')?.textContent||''},playcount:+(c.querySelector('playcount')?.textContent||0)}));
 }
-
-$('#go').onclick=async()=>{
-  const user=$('#u').value.trim(),year=+$('#y').value;
-  if(!user){say('Informe o usuário.');return}
-  if(API_KEY==='COLE_SUA_CHAVE_AQUI'){say('Falta colar a chave da API no início do script do arquivo.');return}
-  try{localStorage.setItem('lfm_u',user)}catch(_){}
-  $('#go').disabled=true;
-  try{start(build(await load(user,year),user,year))}
-  catch(err){say('Não deu certo: '+err.message+'. Confira o usuário e se o perfil é público.')}
-  $('#go').disabled=false;
-};
 
 async function load(user,year){
   const from=Date.UTC(year,0,1)/1e3,to=Math.min(Math.floor(Date.now()/1e3),Date.UTC(year+1,0,1)/1e3);
-  const rt={method:'user.getrecenttracks',user,from,to};
   say('Buscando seus tops…');
-  const [ar,tr,al,tot]=await Promise.all([
-    lf({method:'user.getweeklyartistchart',user,from,to}),
-    lf({method:'user.getweeklytrackchart',user,from,to}),
-    lf({method:'user.getweeklyalbumchart',user,from,to}),
-    lf({...rt,limit:1})]);
-  const total=+tot.recenttracks['@attr'].total;
+  const ar=await lf('weeklyartistchart',{user,from,to});
+  const tr=await lf('weeklytrackchart',{user,from,to});
+  const al=await lf('weeklyalbumchart',{user,from,to});
+  const total=ar.reduce((s,a)=>s+a.playcount,0);
   if(!total)throw new Error('nenhum scrobble em '+year);
-  say('Procurando sua primeira faixa do ano…');
-  const first=arr((await lf({...rt,limit:1,page:total})).recenttracks.track).find(t=>t.date);
   const months=[];
   for(let m=0;m<12;m++){
     const a=Date.UTC(year,m,1)/1e3,b=Date.UTC(year,m+1,1)/1e3;
     if(a>to){months.push(0);continue}
     say('Contando '+MES[m]+'…');
-    months.push(+(await lf({method:'user.getrecenttracks',user,from:a,to:Math.min(b,to),limit:1})).recenttracks['@attr'].total);
+    months.push((await lf('weeklyartistchart',{user,from:a,to:Math.min(b,to)})).reduce((s,x)=>s+x.playcount,0));
   }
-  const hours=Array(24).fill(0),wd=Array(7).fill(0),days={},uniq=new Set();
-  let used=0;const pages=Math.min(Math.ceil(total/200),40);
-  for(let p=1;p<=pages;p++){
-    say('Analisando seus horários… '+Math.round(p/pages*100)+'%');
-    for(const t of arr((await lf({...rt,limit:200,page:p})).recenttracks.track)){
-      if(!t.date)continue;
-      const d=new Date(t.date.uts*1e3);
-      hours[d.getHours()]++;wd[d.getDay()]++;used++;
-      const k=d.toDateString();days[k]=(days[k]||0)+1;
-      uniq.add(t.artist['#text']+'|'+t.name);
-    }
-  }
-  return{total,first,months,hours,wd,days,uniq:uniq.size,used,
-    ar:arr(ar.weeklyartistchart.artist),tr:arr(tr.weeklytrackchart.track),al:arr(al.weeklyalbumchart.album)};
+  return{total,first:null,months,hours:null,wd:null,days:{},uniq:tr.length,used:total,ar,tr,al};
 }
 
 const A=(i,h,c='')=>`<div class="a ${c}" style="--i:${i}">${h}</div>`;
@@ -161,7 +129,7 @@ const bars=(vals,hi,labels,step)=>{const mx=Math.max(...vals,1);return`<div clas
 
 function build(d,user,year){
   const top=d.ar[0]||{name:'—',playcount:0};
-  const mins=Math.round(d.total*3.5),peakH=maxI(d.hours),peakD=maxI(d.wd),peakM=maxI(d.months);
+  const mins=Math.round(d.total*3.5),peakH=d.hours?maxI(d.hours):0,peakD=d.wd?maxI(d.wd):0,peakM=maxI(d.months);
   const bestDay=Object.entries(d.days).sort((a,b)=>b[1]-a[1])[0];
   const share=top.playcount/d.total;
   const status=share>.3?['Relacionamento sério','Você e '+top.name+' já estão praticamente morando juntos.']:share>.15?['Namorando','Você tem um favorito, mas ainda olha para os lados.']:['Solteiro e curtindo','Você escuta de tudo e não se prende a ninguém.'];
@@ -176,7 +144,7 @@ function build(d,user,year){
   S.push(['#ffd23f',`<div style="color:#150505">${A(0,'<h2>Suas faixas mais tocadas</h2>')+rows(d.tr,x=>x.artist['#text'])}</div>`]);
   S.push(['#7a4bff',A(0,'<h2>Seus álbuns do ano</h2>')+rows(d.al,x=>x.artist['#text'])]);
   S.push(['#19c37d',`<div style="color:#07251a">${A(0,`<h2>${MES[peakM]} foi seu mês, com ${n(d.months[peakM])} plays</h2>`)}${bars(d.months,peakM,MES.map(m=>m[0]),1)}</div>`]);
-  S.push(['linear-gradient(160deg,#1b1464,#d51007)',A(0,`<h2>${persona}</h2>`)+A(1,`<p class="sm" style="margin:0 0 6px">Seu horário de pico é ${peakH}h. Seu dia favorito é ${DIA[peakD]}${bestDay?', e o recorde foi em '+new Date(bestDay[0]).toLocaleDateString('pt-BR',{day:'numeric',month:'long'})+' com '+bestDay[1]+' plays':''}.</p>`)+bars(d.hours,peakH,d.hours.map((_,i)=>i%6===0?i+'h':''),.6)+note]);
+  if(d.hours)S.push(['linear-gradient(160deg,#1b1464,#d51007)',A(0,`<h2>${persona}</h2>`)+A(1,`<p class="sm" style="margin:0 0 6px">Seu horário de pico é ${peakH}h. Seu dia favorito é ${DIA[peakD]}${bestDay?', e o recorde foi em '+new Date(bestDay[0]).toLocaleDateString('pt-BR',{day:'numeric',month:'long'})+' com '+bestDay[1]+' plays':''}.</p>`)+bars(d.hours,peakH,d.hours.map((_,i)=>i%6===0?i+'h':''),.6)+note]);
   S.push(['#ff6a3d',`<div style="color:#150505">${A(0,'<h2>Seu status sonoro</h2>')+A(1,`<div class="card"><div class="big" style="font-size:clamp(36px,10vw,84px)">${status[0]}</div><p class="sm">${e(status[1])}</p></div>`)}</div>`]);
   S.push(['#150505',A(0,`<div class="rcpt"><h3>LAST.FM ${year}</h3><div class="l2"><span>Cliente</span><span>${e(user)}</span></div><hr>${d.tr.slice(0,5).map(t=>`<div class="l2"><span>${e(t.name)}</span><span>${t.playcount}x</span></div>`).join('')}<hr><div class="l2"><span>Artista nº 1</span><span>${e(top.name)}</span></div><div class="l2"><span>Scrobbles</span><span>${n(d.total)}</span></div><div class="l2"><span>Minutos (est.)</span><span>${n(mins)}</span></div><hr><p style="text-align:center">OBRIGADO POR OUVIR</p></div>`)+A(2,'<button class="again" id="again">Ver outro usuário</button>'),true]);
   return S;
